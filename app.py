@@ -1,12 +1,62 @@
-import streamlit as st
+try:
+    import streamlit as st
+except Exception:
+    # Streamlit not available: provide a minimal stub so the file can be parsed/run
+    # in environments where Streamlit is not installed (e.g., linters or CI).
+    class _DummySidebar:
+        def header(self, *a, **k): pass
+        def markdown(self, *a, **k): pass
+        def button(self, *a, **k): return False
+
+    class _DummySpinner:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return None
+        def __exit__(self, *args): return False
+
+    class _DummySt:
+        def __init__(self):
+            self.session_state = {}
+            self.sidebar = _DummySidebar()
+
+        def set_page_config(self, *a, **k): pass
+        def title(self, *a, **k): pass
+        def markdown(self, *a, **k): pass
+        def header(self, *a, **k): pass
+        def text_area(self, label, height=None, placeholder=None, key=None):
+            if key:
+                return self.session_state.get(key, "")
+            return ""
+        def error(self, *a, **k): print("ERROR:", *a)
+        def debug(self, *a, **k): print("DEBUG:", *a)
+        def selectbox(self, label, options, index=0, key=None):
+            return options[index] if options else None
+        def file_uploader(self, *a, **k): return None
+        def button(self, *a, **k): return False
+        def spinner(self, *a, **k): return _DummySpinner()
+        def success(self, *a, **k): pass
+        def audio(self, *a, **k): pass
+        def download_button(self, *a, **k): pass
+
+    st = _DummySt()
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 import os
 from dotenv import load_dotenv
-from pydub import AudioSegment
-from pydub.utils import which
+# pydub is convenient but on some hosted platforms the `audioop` C-extension
+# (used by pydub) isn't available. Import pydub optionally and fall back to
+# using ffmpeg via subprocess if pydub cannot be imported.
+try:
+    from pydub import AudioSegment
+    from pydub.utils import which as pydub_which
+    PYDUB_AVAILABLE = True
+except Exception:
+    AudioSegment = None
+    pydub_which = None
+    PYDUB_AVAILABLE = False
 import tempfile
+import shutil
+import subprocess
 
 # Load environment variables
 load_dotenv()
@@ -120,30 +170,115 @@ def generate_voice(text, voice_id):
     return resp.content
 
 def mix_audio(voice_data, bg_music_data=None):
-    """Mix voice with background music using Pydub."""
+    """Mix voice with background music.
+
+    Prefer pydub if available; otherwise use ffmpeg CLI to perform mixing so
+    the app can run on hosts that don't provide the audioop C-extension.
+    Returns path to the final mp3 file.
+    """
+    # Write voice to temp file
     with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as voice_file:
         voice_file.write(voice_data)
         voice_file_path = voice_file.name
-
-    voice_audio = AudioSegment.from_mp3(voice_file_path)
 
     if bg_music_data:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as bg_file:
             bg_file.write(bg_music_data)
             bg_file_path = bg_file.name
-
-        bg_music = AudioSegment.from_mp3(bg_file_path)
-        bg_music = bg_music - 15  # Reduce volume
-        final = bg_music.overlay(voice_audio)
-        os.unlink(bg_file_path)
     else:
-        final = voice_audio
+        bg_file_path = None
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as final_file:
-        final.export(final_file.name, format="mp3")
-        final_path = final_file.name
+    final_path = None
 
-    os.unlink(voice_file_path)
+    if PYDUB_AVAILABLE and AudioSegment is not None:
+        # Use pydub if it's available
+        try:
+            voice_audio = AudioSegment.from_mp3(voice_file_path)
+            if bg_file_path:
+                bg_music = AudioSegment.from_mp3(bg_file_path)
+                bg_music = bg_music - 15
+                final = bg_music.overlay(voice_audio)
+            else:
+                final = voice_audio
+
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as final_file:
+                final.export(final_file.name, format="mp3")
+                final_path = final_file.name
+        finally:
+            if bg_file_path:
+                try:
+                    os.unlink(bg_file_path)
+                except Exception:
+                    pass
+            try:
+                os.unlink(voice_file_path)
+            except Exception:
+                pass
+        return final_path
+
+    # Otherwise, use ffmpeg CLI to mix the audio (amix).
+    # Ensure ffmpeg is available
+    # Use pydub_which if available, otherwise shutil.which
+    if PYDUB_AVAILABLE and pydub_which:
+        ffmpeg_cmd = pydub_which("ffmpeg")
+    else:
+        ffmpeg_cmd = shutil.which("ffmpeg")
+
+    if not ffmpeg_cmd:
+        # Clean up temporary files and raise an informative error
+        if bg_file_path:
+            try:
+                os.unlink(bg_file_path)
+            except Exception:
+                pass
+        try:
+            os.unlink(voice_file_path)
+        except Exception:
+            pass
+        raise RuntimeError("ffmpeg is required for audio mixing but was not found on PATH")
+
+    # Build ffmpeg command. We reduce background volume and mix with voice.
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as out_file:
+        out_path = out_file.name
+
+    try:
+        if bg_file_path:
+            # Use filter_complex: reduce bg volume to -15dB (volume=0.18) then amix
+            cmd = [
+                ffmpeg_cmd,
+                '-y',
+                '-i', bg_file_path,
+                '-i', voice_file_path,
+                '-filter_complex', "[0:a]volume=0.18[a0];[a0][1:a]amix=inputs=2:duration=first:dropout_transition=2,volume=1",
+                '-c:a', 'libmp3lame',
+                '-q:a', '4',
+                out_path,
+            ]
+        else:
+            # No bg music, just re-encode voice to ensure consistent mp3
+            cmd = [
+                ffmpeg_cmd,
+                '-y',
+                '-i', voice_file_path,
+                '-c:a', 'libmp3lame',
+                '-q:a', '4',
+                out_path,
+            ]
+
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        final_path = out_path
+    finally:
+        # remove inputs
+        if bg_file_path:
+            try:
+                os.unlink(bg_file_path)
+            except Exception:
+                pass
+        try:
+            os.unlink(voice_file_path)
+        except Exception:
+            pass
+
     return final_path
 
 # Streamlit UI
@@ -169,15 +304,26 @@ script = st.text_area("Enter your brand message or script:", height=150, placeho
 # AudioSegment.from_mp3(...) will attempt to spawn ffmpeg/ffprobe and fail
 # with a subprocess/CreateProcess error (the stack you saw).
 def _ensure_ffmpeg_available():
-    ffmpeg_path = which("ffmpeg")
-    ffprobe_path = which("ffprobe")
+    # Try using pydub's which() if available, otherwise fall back to shutil.which.
+    if PYDUB_AVAILABLE and pydub_which:
+        ffmpeg_path = pydub_which("ffmpeg")
+        ffprobe_path = pydub_which("ffprobe")
+    else:
+        ffmpeg_path = shutil.which("ffmpeg")
+        ffprobe_path = shutil.which("ffprobe")
+
     if not ffmpeg_path:
         return False, ffmpeg_path, ffprobe_path
 
-    # Configure pydub to use the discovered ffmpeg/ffprobe executables
-    AudioSegment.converter = ffmpeg_path
-    if ffprobe_path:
-        AudioSegment.ffprobe = ffprobe_path
+    # Configure pydub if it's available
+    if PYDUB_AVAILABLE and AudioSegment is not None:
+        try:
+            AudioSegment.converter = ffmpeg_path
+            if ffprobe_path:
+                AudioSegment.ffprobe = ffprobe_path
+        except Exception:
+            pass
+
     return True, ffmpeg_path, ffprobe_path
 
 # Run the check and show a friendly error + instructions if missing.
